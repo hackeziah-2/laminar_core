@@ -699,7 +699,7 @@ async def create_aircraft_technical_log(
     await session.commit()
     await session.refresh(entry)
     await session.refresh(entry, ['aircraft', 'component_parts'])
-    invalidate_fuel_report_cache(origin_date=getattr(entry, "origin_date", None))
+    invalidate_fuel_report_cache()
 
     if audit_module_name and audit_table_name:
         await create_audit_log(
@@ -870,9 +870,7 @@ async def update_aircraft_technical_log(
         .where(AircraftTechnicalLog.is_deleted.is_(False))
     )
     reloaded = result.scalar_one_or_none()
-    invalidate_fuel_report_cache(
-        origin_date=getattr(reloaded, "origin_date", None) if reloaded else None
-    )
+    invalidate_fuel_report_cache()
 
     if reloaded and audit_module_name and audit_table_name:
         await create_audit_log(
@@ -993,6 +991,7 @@ async def bulk_update_aircraft_technical_log_work_status(
 
     if touched_rows:
         await session.commit()
+        invalidate_fuel_report_cache()
     else:
         await session.rollback()
 
@@ -1618,7 +1617,7 @@ async def soft_delete_aircraft_technical_log(
     obj.soft_delete()
     session.add(obj)
     await session.commit()
-    invalidate_fuel_report_cache(origin_date=getattr(obj, "origin_date", None))
+    invalidate_fuel_report_cache()
 
     if audit_module_name and audit_table_name:
         await create_audit_log(
@@ -1691,6 +1690,7 @@ async def bulk_soft_delete_aircraft_technical_logs(
 
     if touched_rows:
         await session.commit()
+        invalidate_fuel_report_cache()
     else:
         await session.rollback()
 
