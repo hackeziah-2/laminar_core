@@ -166,7 +166,8 @@ def test_monthly_report_shape_and_aggregates(client: TestClient):
     assert body["summary"]["total_hours"] == 4.5
     assert body["summary"]["total_fuel_gal"] == 33.0
     assert body["summary"]["total_landings"] == 4
-    assert not any(f["code"] == "missing_fuel_fields" for f in body["data_quality_flags"])
+    assert body["summary"]["avg_fuel_burn_per_hour"] == 7.33  # 33 / 4.5
+    assert any(f["code"] == "missing_fuel_fields" for f in body["data_quality_flags"])
 
 
 @pytest.mark.no_auth
@@ -539,6 +540,151 @@ def test_off_blocks_date_filter_excludes_null_and_uses_exclusive_end(
     assert months["2023-01"] == 10.0
     assert months["2023-12"] == 5.0
     assert "2024-01" not in months
+
+
+@pytest.mark.no_auth
+def test_bulk_delete_and_date_move_do_not_serve_stale_hours(client: TestClient):
+    """A cached report must not keep hours after bulk delete or a year change."""
+    from app.models.account import AccountInformation
+    from app.repository.aircraft_technical_log import (
+        bulk_soft_delete_aircraft_technical_logs,
+        update_aircraft_technical_log,
+    )
+    from app.schemas.aircraft_technical_log_schema import AircraftTechnicalLogUpdate
+    from tests.factories.rbac import seed_account, seed_role
+
+    invalidate_fuel_report_cache()
+
+    async def seed() -> dict:
+        async with TestSessionLocal() as session:
+            deleted = Aircraft(
+                registration="RP-C-DEL",
+                model="172",
+                msn="MSN-CACHE-DEL",
+                base="MNL",
+                ownership="Owner",
+                status="Active",
+            )
+            moved = Aircraft(
+                registration="RP-C-MOVE",
+                model="172",
+                msn="MSN-CACHE-MOVE",
+                base="MNL",
+                ownership="Owner",
+                status="Active",
+            )
+            session.add_all([deleted, moved])
+            await session.flush()
+            gone = AircraftTechnicalLog(
+                aircraft_fk=deleted.id,
+                sequence_no="CDEL",
+                work_status=WorkStatus.PENDING,
+                origin_date=date(2025, 7, 10),
+                airframe_run_time=Decimal("25"),
+                hobbs_meter_start=Decimal("1"),
+                tachometer_start=Decimal("1"),
+                fuel_qty_left_prior_departure=Decimal("10"),
+                fuel_qty_right_prior_departure=Decimal("0"),
+                fuel_qty_left_after_on_blks=Decimal("0"),
+                fuel_qty_right_after_on_blks=Decimal("0"),
+                oil_qty_prior_departure=Decimal("1"),
+                oil_qty_after_on_blks=Decimal("1"),
+            )
+            shifting = AircraftTechnicalLog(
+                aircraft_fk=moved.id,
+                sequence_no="CMOV",
+                work_status=WorkStatus.PENDING,
+                origin_date=date(2025, 7, 10),
+                airframe_run_time=Decimal("40"),
+                hobbs_meter_start=Decimal("1"),
+                tachometer_start=Decimal("1"),
+                fuel_qty_left_prior_departure=Decimal("10"),
+                fuel_qty_right_prior_departure=Decimal("0"),
+                fuel_qty_left_after_on_blks=Decimal("0"),
+                fuel_qty_right_after_on_blks=Decimal("0"),
+                oil_qty_prior_departure=Decimal("1"),
+                oil_qty_after_on_blks=Decimal("1"),
+            )
+            session.add_all([gone, shifting])
+            role_id = await seed_role(session, name="Admin")
+            account_id = await seed_account(session, role_id=role_id)
+            await session.commit()
+            return {
+                "delete_id": gone.id,
+                "move_id": shifting.id,
+                "account_id": account_id,
+            }
+
+    seeded = asyncio.run(seed())
+
+    before_delete = client.get(
+        ENDPOINT,
+        params={
+            "start_month": "2025-07",
+            "end_month": "2025-07",
+            "aircraft": "RP-C-DEL",
+            "years": "2025",
+        },
+    )
+    assert before_delete.status_code == 200, before_delete.text
+    assert before_delete.json()["summary"]["total_hours"] == 25.0
+
+    before_move = client.get(
+        ENDPOINT,
+        params={
+            "start_month": "2025-01",
+            "end_month": "2025-12",
+            "aircraft": "RP-C-MOVE",
+            "years": "2025,2026",
+        },
+    )
+    assert before_move.status_code == 200, before_move.text
+    assert before_move.json()["yoy_flying_hours"]["grand_total"]["2025"] == 40.0
+
+    async def mutate() -> None:
+        async with TestSessionLocal() as session:
+            await bulk_soft_delete_aircraft_technical_logs(
+                session,
+                atl_ids=[seeded["delete_id"]],
+            )
+            account = await session.get(AccountInformation, seeded["account_id"])
+            updated = await update_aircraft_technical_log(
+                session,
+                seeded["move_id"],
+                AircraftTechnicalLogUpdate(origin_date=date(2026, 3, 15)),
+                current_account=account,
+            )
+            assert updated is not None
+            assert updated.origin_date == date(2026, 3, 15)
+
+    asyncio.run(mutate())
+
+    after_delete = client.get(
+        ENDPOINT,
+        params={
+            "start_month": "2025-07",
+            "end_month": "2025-07",
+            "aircraft": "RP-C-DEL",
+            "years": "2025",
+        },
+    )
+    assert after_delete.status_code == 200, after_delete.text
+    assert after_delete.json()["summary"]["total_hours"] == 0.0
+
+    after_move = client.get(
+        ENDPOINT,
+        params={
+            "start_month": "2025-01",
+            "end_month": "2025-12",
+            "aircraft": "RP-C-MOVE",
+            "years": "2025,2026",
+        },
+    )
+    assert after_move.status_code == 200, after_move.text
+    moved_body = after_move.json()
+    assert moved_body["summary"]["total_hours"] == 0.0
+    assert moved_body["yoy_flying_hours"]["grand_total"]["2025"] == 0.0
+    assert moved_body["yoy_flying_hours"]["grand_total"]["2026"] == 40.0
 
 
 @pytest.mark.no_auth

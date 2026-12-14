@@ -30,20 +30,14 @@ def _fuel_report_status_filter():
 _OFF_BLOCKS_DATE = AircraftTechnicalLog.origin_date
 _MONTH_DATE = _OFF_BLOCKS_DATE.label("month_date")
 
-# RUN TIME with practical fallbacks; null → 0
-_RUN_TIME = func.coalesce(
-    AircraftTechnicalLog.airframe_run_time,
-    AircraftTechnicalLog.auto_airframe_run_time,
-    AircraftTechnicalLog.tachometer_total,
-    0,
-).label("run_time")
-
 
 def _nz(column, label: str):
     """COALESCE(column, 0) labeled for Row attribute access."""
     return func.coalesce(column, 0).label(label)
 
 
+# Fuel and oil are selected raw so a missing tank is not stored as zero.
+# Leg hours are resolved in the service from these raw time fields.
 _FUEL_REPORT_COLUMNS = (
     AircraftTechnicalLog.id,
     AircraftTechnicalLog.sequence_no,
@@ -52,28 +46,20 @@ _FUEL_REPORT_COLUMNS = (
     _MONTH_DATE,
     _OFF_BLOCKS_DATE.label("off_blocks_date"),
     AircraftTechnicalLog.origin_date,
-    _RUN_TIME,
-    _nz(AircraftTechnicalLog.fuel_qty_left_uplift_qty, "fuel_qty_left_uplift_qty"),
-    _nz(AircraftTechnicalLog.fuel_qty_right_uplift_qty, "fuel_qty_right_uplift_qty"),
-    _nz(
-        AircraftTechnicalLog.fuel_qty_left_prior_departure,
-        "fuel_qty_left_prior_departure",
-    ),
-    _nz(
-        AircraftTechnicalLog.fuel_qty_right_prior_departure,
-        "fuel_qty_right_prior_departure",
-    ),
-    _nz(
-        AircraftTechnicalLog.fuel_qty_left_after_on_blks,
-        "fuel_qty_left_after_on_blks",
-    ),
-    _nz(
-        AircraftTechnicalLog.fuel_qty_right_after_on_blks,
-        "fuel_qty_right_after_on_blks",
-    ),
-    _nz(AircraftTechnicalLog.oil_qty_uplift_qty, "oil_qty_uplift_qty"),
-    _nz(AircraftTechnicalLog.oil_qty_prior_departure, "oil_qty_prior_departure"),
-    _nz(AircraftTechnicalLog.oil_qty_after_on_blks, "oil_qty_after_on_blks"),
+    AircraftTechnicalLog.airframe_run_time,
+    AircraftTechnicalLog.auto_airframe_run_time,
+    AircraftTechnicalLog.tachometer_start,
+    AircraftTechnicalLog.tachometer_end,
+    AircraftTechnicalLog.tachometer_total,
+    AircraftTechnicalLog.fuel_qty_left_uplift_qty,
+    AircraftTechnicalLog.fuel_qty_right_uplift_qty,
+    AircraftTechnicalLog.fuel_qty_left_prior_departure,
+    AircraftTechnicalLog.fuel_qty_right_prior_departure,
+    AircraftTechnicalLog.fuel_qty_left_after_on_blks,
+    AircraftTechnicalLog.fuel_qty_right_after_on_blks,
+    AircraftTechnicalLog.oil_qty_uplift_qty,
+    AircraftTechnicalLog.oil_qty_prior_departure,
+    AircraftTechnicalLog.oil_qty_after_on_blks,
     _nz(AircraftTechnicalLog.number_of_landings, "number_of_landings"),
 )
 

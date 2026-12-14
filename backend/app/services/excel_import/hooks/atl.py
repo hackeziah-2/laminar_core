@@ -31,7 +31,7 @@ class AtlImportHook(ImportHook):
         from app.services.aircraft_fuel_report_service import invalidate_fuel_report_cache
 
         target = existing or obj
-        invalidate_fuel_report_cache(origin_date=getattr(target, "origin_date", None))
+        invalidate_fuel_report_cache()
 
         parts = getattr(validated, "component_parts", None)
         if parts is None:
