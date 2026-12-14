@@ -201,24 +201,35 @@ def fuel_consumed(
     right_prior: Optional[Decimal],
     left_after: Optional[Decimal],
     right_after: Optional[Decimal],
-) -> Decimal:
+) -> Optional[Decimal]:
     """
     (PRIOR DEP. LEFT + PRIOR DEP. RIGHT) − (AFTER ON-BLKS LEFT + AFTER ON-BLKS RIGHT).
 
-    Null sides are treated as 0.
+    Returns None when any side is missing. A negative result is returned so the
+    caller can flag it and keep it out of the fuel sum.
     """
-    return (
-        (_nz(left_prior) + _nz(right_prior))
-        - (_nz(left_after) + _nz(right_after))
+    values = (
+        _to_decimal(left_prior),
+        _to_decimal(right_prior),
+        _to_decimal(left_after),
+        _to_decimal(right_after),
     )
+    if any(value is None for value in values):
+        return None
+    left_p, right_p, left_a, right_a = values
+    return (left_p + right_p) - (left_a + right_a)
 
 
 def oil_consumed(
     oil_prior: Optional[Decimal],
     oil_after: Optional[Decimal],
-) -> Decimal:
-    """OIL PRIOR DEP − OIL AFTER ON-BLKS; nulls treated as 0."""
-    return _nz(oil_prior) - _nz(oil_after)
+) -> Optional[Decimal]:
+    """OIL PRIOR DEP − OIL AFTER ON-BLKS. None when either side is missing."""
+    prior = _to_decimal(oil_prior)
+    after = _to_decimal(oil_after)
+    if prior is None or after is None:
+        return None
+    return prior - after
 
 
 def fuel_burn_per_hour(
@@ -313,21 +324,100 @@ def _row_month_date(row: Any) -> Optional[date]:
 
 
 def _row_run_time(row: Any) -> Decimal:
-    """Prefer SQL run_time coalesce; then airframe / auto / tach fields; else 0."""
-    for attr in (
-        "run_time",
-        "airframe_run_time",
-        "auto_airframe_run_time",
-        "tachometer_total",
-    ):
-        hours = _to_decimal(getattr(row, attr, None))
-        if hours is not None:
-            return hours
+    """Leg hours for fuel burn.
+
+    Explicit airframe run time wins, including 0. Otherwise the tachometer
+    delta, then the stored auto run time, then tachometer total, else 0.
+    """
+    airframe = _to_decimal(getattr(row, "airframe_run_time", None))
+    if airframe is not None:
+        return airframe
+
+    tach_start = _to_decimal(getattr(row, "tachometer_start", None))
+    tach_end = _to_decimal(getattr(row, "tachometer_end", None))
+    if tach_start is not None and tach_end is not None:
+        return abs(tach_end - tach_start)
+
+    auto = _to_decimal(getattr(row, "auto_airframe_run_time", None))
+    if auto is not None:
+        return auto
+
+    tach_total = _to_decimal(getattr(row, "tachometer_total", None))
+    if tach_total is not None:
+        return tach_total
     return _ZERO
 
 
+def _counted_fuel(
+    state: _BuildState,
+    row: Any,
+    tail: str,
+    left_prior: Optional[Decimal],
+    right_prior: Optional[Decimal],
+    left_after: Optional[Decimal],
+    right_after: Optional[Decimal],
+) -> Decimal:
+    """Fuel added to totals. Incomplete or negative rows contribute 0 and a flag."""
+    fuel = fuel_consumed(left_prior, right_prior, left_after, right_after)
+    if fuel is None:
+        _flag(
+            state,
+            code="missing_fuel_fields",
+            message="one or more fuel tank quantities are missing; fuel counted as 0",
+            row=row,
+            tail=tail,
+        )
+        return _ZERO
+    if fuel < _ZERO:
+        _flag(
+            state,
+            code="negative_fuel_consumed",
+            message=(
+                f"fuel_consumed={fuel} (AFTER ON-BLKS exceeds PRIOR DEP.) "
+                "— logbook entry error; fuel counted as 0"
+            ),
+            row=row,
+            tail=tail,
+        )
+        return _ZERO
+    return fuel
+
+
+def _counted_oil(
+    state: _BuildState,
+    row: Any,
+    tail: str,
+    oil_prior: Any,
+    oil_after: Any,
+) -> Decimal:
+    """Oil added to totals. Incomplete or negative rows contribute 0 and a flag."""
+    oil = oil_consumed(oil_prior, oil_after)
+    if oil is None:
+        _flag(
+            state,
+            code="missing_oil_fields",
+            message="oil prior or after on-blocks is missing; oil counted as 0",
+            row=row,
+            tail=tail,
+        )
+        return _ZERO
+    if oil < _ZERO:
+        _flag(
+            state,
+            code="negative_oil_consumed",
+            message=(
+                f"oil_consumed={oil} (AFTER ON-BLKS exceeds PRIOR DEP.) "
+                "— logbook entry error; oil counted as 0"
+            ),
+            row=row,
+            tail=tail,
+        )
+        return _ZERO
+    return oil
+
+
 def process_atl_rows(rows: Sequence[Any]) -> _BuildState:
-    """Aggregate ATL rows; null numerics treated as 0. Attach data-quality flags."""
+    """Aggregate ATL rows. Hours always count. Incomplete fuel or oil counts as 0."""
     state = _BuildState()
 
     for row in rows:
@@ -340,21 +430,15 @@ def process_atl_rows(rows: Sequence[Any]) -> _BuildState:
         hours = _row_run_time(row)
         landings = int(_nz(getattr(row, "number_of_landings", None)))
 
-        left_prior = _nz(row.fuel_qty_left_prior_departure)
-        right_prior = _nz(row.fuel_qty_right_prior_departure)
-        left_after = _nz(row.fuel_qty_left_after_on_blks)
-        right_after = _nz(row.fuel_qty_right_after_on_blks)
-        left_uplift = _nz(row.fuel_qty_left_uplift_qty)
-        right_uplift = _nz(row.fuel_qty_right_uplift_qty)
+        left_prior = _to_decimal(getattr(row, "fuel_qty_left_prior_departure", None))
+        right_prior = _to_decimal(getattr(row, "fuel_qty_right_prior_departure", None))
+        left_after = _to_decimal(getattr(row, "fuel_qty_left_after_on_blks", None))
+        right_after = _to_decimal(getattr(row, "fuel_qty_right_after_on_blks", None))
+        left_uplift = _to_decimal(getattr(row, "fuel_qty_left_uplift_qty", None))
+        right_uplift = _to_decimal(getattr(row, "fuel_qty_right_uplift_qty", None))
 
-        fuel = fuel_consumed(left_prior, right_prior, left_after, right_after)
-        oil = oil_consumed(
-            row.oil_qty_prior_departure,
-            row.oil_qty_after_on_blks,
-        )
-
-        # Chain check: PRIOR ≈ previous row's (AFTER ON-BLKS + uplift) for same aircraft
-        if tail:
+        # Chain check uses recorded priors only. A missing side is not treated as 0.
+        if tail and left_prior is not None and right_prior is not None:
             prior_total = left_prior + right_prior
             expected = state.last_after_plus_uplift.get(tail)
             if expected is not None and abs(prior_total - expected) > _CHAIN_TOLERANCE:
@@ -369,19 +453,17 @@ def process_atl_rows(rows: Sequence[Any]) -> _BuildState:
                     tail=tail,
                 )
 
-        if fuel < _ZERO:
-            _flag(
-                state,
-                code="negative_fuel_consumed",
-                message=(
-                    f"fuel_consumed={fuel} (AFTER ON-BLKS exceeds PRIOR DEP.) "
-                    "— logbook entry error"
-                ),
-                row=row,
-                tail=tail,
-            )
+        fuel = _counted_fuel(
+            state, row, tail, left_prior, right_prior, left_after, right_after
+        )
+        oil = _counted_oil(
+            state,
+            row,
+            tail,
+            getattr(row, "oil_qty_prior_departure", None),
+            getattr(row, "oil_qty_after_on_blks", None),
+        )
 
-        # Always count hours / landings / fuel / oil (nulls already 0)
         state.by_month[mk].add_hours(hours)
         state.by_month[mk].add_landings(landings)
         state.by_month[mk].add_fuel(fuel)
@@ -395,9 +477,10 @@ def process_atl_rows(rows: Sequence[Any]) -> _BuildState:
             state.by_month_aircraft[mk][tail].add_landings(landings)
             state.by_month_aircraft[mk][tail].add_fuel(fuel)
             state.by_month_aircraft[mk][tail].add_oil(oil)
-            state.last_after_plus_uplift[tail] = (
-                left_after + right_after + left_uplift + right_uplift
-            )
+            if left_after is not None and right_after is not None:
+                state.last_after_plus_uplift[tail] = (
+                    left_after + right_after + _nz(left_uplift) + _nz(right_uplift)
+                )
 
     return state
 

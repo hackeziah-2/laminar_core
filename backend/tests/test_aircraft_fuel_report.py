@@ -45,17 +45,17 @@ def test_fuel_consumed_workbook_formula():
     ) == Decimal("12")
 
 
-def test_fuel_consumed_nulls_treated_as_zero():
-    """Null sides become 0: (18+0) − (13+10) = −5."""
+def test_fuel_consumed_null_side_is_unmeasured():
+    """A missing tank is not coerced to 0, which would invent −5."""
     assert fuel_consumed(
         Decimal("18"), None, Decimal("13"), Decimal("10")
-    ) == Decimal("-5")
+    ) is None
 
 
 def test_oil_consumed():
     assert oil_consumed(Decimal("8"), Decimal("6")) == Decimal("2")
-    assert oil_consumed(None, Decimal("6")) == Decimal("-6")
-    assert oil_consumed(Decimal("8"), None) == Decimal("8")
+    assert oil_consumed(None, Decimal("6")) is None
+    assert oil_consumed(Decimal("8"), None) is None
 
 
 def test_fuel_burn_null_when_zero_hours_never_nan():
@@ -129,27 +129,28 @@ def test_ym_to_exclusive_range_half_open():
     assert exclusive_month_end(2026, 7) == date(2026, 8, 1)
 
 
-def test_null_fuel_fields_treated_as_zero():
-    """Null PRIOR/AFTER sides become 0 — fuel still aggregated, no missing flag."""
+def test_null_fuel_fields_count_zero_and_keep_hours():
+    """A missing tank adds 0 fuel, keeps hours, and does not invent a negative."""
     rows = [
         _row(
             airframe_run_time=Decimal("1.5"),
-            fuel_qty_left_prior_departure=None,
-            fuel_qty_right_prior_departure=Decimal("10"),
-            fuel_qty_left_after_on_blks=Decimal("5"),
-            fuel_qty_right_after_on_blks=Decimal("5"),
+            fuel_qty_left_prior_departure=Decimal("18"),
+            fuel_qty_right_prior_departure=None,
+            fuel_qty_left_after_on_blks=Decimal("13"),
+            fuel_qty_right_after_on_blks=Decimal("10"),
         )
     ]
     state = process_atl_rows(rows)
     assert state.grand.hours == Decimal("1.5")
-    # (0+10) − (5+5) = 0
     assert state.grand.fuel == Decimal("0")
-    assert not any(f.code == "missing_fuel_fields" for f in state.flags)
+    assert any(f.code == "missing_fuel_fields" for f in state.flags)
+    assert not any(f.code == "negative_fuel_consumed" for f in state.flags)
 
 
-def test_negative_fuel_flagged_not_dropped():
+def test_negative_fuel_flagged_and_counts_zero():
     rows = [
         _row(
+            airframe_run_time=Decimal("2.5"),
             fuel_qty_left_prior_departure=Decimal("5"),
             fuel_qty_right_prior_departure=Decimal("5"),
             fuel_qty_left_after_on_blks=Decimal("8"),
@@ -157,7 +158,8 @@ def test_negative_fuel_flagged_not_dropped():
         )
     ]
     state = process_atl_rows(rows)
-    assert state.grand.fuel == Decimal("-3")
+    assert state.grand.hours == Decimal("2.5")
+    assert state.grand.fuel == Decimal("0")
     assert any(f.code == "negative_fuel_consumed" for f in state.flags)
 
 
@@ -454,3 +456,112 @@ def test_cache_invalidate_clears():
     rows = [_row()]
     report = build_fuel_report(rows, start_month="2026-01", end_month="2026-01")
     assert report.monthly[0].hours == 2.5
+
+
+def test_sheet_burn_is_fuel_divided_by_hours():
+    """Jan-26 RP-C12: 771.50 gal / 128.15 h = 6.02."""
+    assert fuel_burn_per_hour(Decimal("771.50"), Decimal("128.15")) == 6.02
+
+
+def test_fleet_burn_is_sum_over_sum_not_average_of_rates():
+    rows = [
+        _row(
+            registration="RP-C12",
+            airframe_run_time=Decimal("128.15"),
+            fuel_qty_left_prior_departure=Decimal("771.50"),
+            fuel_qty_right_prior_departure=Decimal("0"),
+            fuel_qty_left_after_on_blks=Decimal("0"),
+            fuel_qty_right_after_on_blks=Decimal("0"),
+        ),
+        _row(
+            id=2,
+            sequence_no="2",
+            aircraft_fk=11,
+            registration="RP-C14",
+            airframe_run_time=Decimal("10"),
+            fuel_qty_left_prior_departure=Decimal("100"),
+            fuel_qty_right_prior_departure=Decimal("0"),
+            fuel_qty_left_after_on_blks=Decimal("0"),
+            fuel_qty_right_after_on_blks=Decimal("0"),
+        ),
+    ]
+    report = build_fuel_report(rows, start_month="2026-01", end_month="2026-01")
+    month = report.monthly[0]
+    assert month.hours == 138.15
+    assert month.fuel_gal == 871.50
+    assert month.fuel_burn_per_hour == 6.31
+    by_tail = {a.tail_number: a for a in month.aircraft_breakdown}
+    assert by_tail["RP-C12"].fuel_burn_per_hour == 6.02
+    assert by_tail["RP-C14"].fuel_burn_per_hour == 10.0
+    assert month.fuel_burn_per_hour != 8.01
+    assert sum(a.hours for a in month.aircraft_breakdown) == month.hours
+    assert sum(a.fuel_gal for a in month.aircraft_breakdown) == month.fuel_gal
+    assert report.summary.total_hours == month.hours
+    assert report.summary.total_fuel_gal == month.fuel_gal
+    assert report.summary.avg_fuel_burn_per_hour == month.fuel_burn_per_hour
+
+
+def test_tach_delta_used_when_run_time_missing():
+    rows = [
+        _row(
+            airframe_run_time=None,
+            auto_airframe_run_time=Decimal("9"),
+            tachometer_start=Decimal("1"),
+            tachometer_end=Decimal("3.5"),
+            tachometer_total=Decimal("99"),
+            fuel_qty_left_prior_departure=Decimal("10"),
+            fuel_qty_right_prior_departure=Decimal("0"),
+            fuel_qty_left_after_on_blks=Decimal("0"),
+            fuel_qty_right_after_on_blks=Decimal("0"),
+        )
+    ]
+    report = build_fuel_report(rows, start_month="2026-01", end_month="2026-01")
+    assert report.summary.total_hours == 2.5
+    assert report.summary.total_fuel_gal == 10.0
+    assert report.summary.avg_fuel_burn_per_hour == 4.0
+
+
+def test_explicit_zero_run_time_ignores_tach_delta():
+    rows = [
+        _row(
+            airframe_run_time=Decimal("0"),
+            tachometer_start=Decimal("1"),
+            tachometer_end=Decimal("5"),
+            fuel_qty_left_prior_departure=Decimal("10"),
+            fuel_qty_right_prior_departure=Decimal("0"),
+            fuel_qty_left_after_on_blks=Decimal("0"),
+            fuel_qty_right_after_on_blks=Decimal("0"),
+        )
+    ]
+    report = build_fuel_report(rows, start_month="2026-01", end_month="2026-01")
+    assert report.summary.total_hours == 0.0
+    assert report.summary.total_fuel_gal == 10.0
+    assert report.summary.avg_fuel_burn_per_hour is None
+
+
+def test_missing_oil_counts_zero_and_keeps_hours():
+    rows = [
+        _row(
+            airframe_run_time=Decimal("2"),
+            oil_qty_prior_departure=None,
+            oil_qty_after_on_blks=Decimal("6"),
+        )
+    ]
+    state = process_atl_rows(rows)
+    assert state.grand.hours == Decimal("2")
+    assert state.grand.oil == Decimal("0")
+    assert any(f.code == "missing_oil_fields" for f in state.flags)
+
+
+def test_negative_oil_counts_zero_and_is_flagged():
+    rows = [
+        _row(
+            airframe_run_time=Decimal("2"),
+            oil_qty_prior_departure=Decimal("1"),
+            oil_qty_after_on_blks=Decimal("4"),
+        )
+    ]
+    state = process_atl_rows(rows)
+    assert state.grand.hours == Decimal("2")
+    assert state.grand.oil == Decimal("0")
+    assert any(f.code == "negative_oil_consumed" for f in state.flags)
