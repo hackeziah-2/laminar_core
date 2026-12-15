@@ -8,7 +8,7 @@ import threading
 from calendar import monthrange
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any, DefaultDict, Dict, List, Optional, Sequence, Tuple
 
@@ -323,8 +323,75 @@ def _row_month_date(row: Any) -> Optional[date]:
     return None
 
 
+def _as_date(value: Any) -> Optional[date]:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    return None
+
+
+def _as_time(value: Any) -> Optional[time]:
+    if isinstance(value, datetime):
+        return value.time()
+    if isinstance(value, time):
+        return value
+    return None
+
+
+def _block_hours(row: Any) -> Optional[Decimal]:
+    """Off-blocks to on-blocks as decimal hours (minutes ÷ 60).
+
+    None when either clock or the off-blocks date is missing, so the caller
+    can fall back to stored run time. A negative result means on-blocks is
+    before off-blocks.
+    """
+    start_d = _as_date(getattr(row, "origin_date", None))
+    if start_d is None:
+        start_d = _as_date(getattr(row, "off_blocks_date", None))
+    start_t = _as_time(getattr(row, "origin_time", None))
+    end_t = _as_time(getattr(row, "destination_time", None))
+    if start_d is None or start_t is None or end_t is None:
+        return None
+
+    end_d = _as_date(getattr(row, "destination_date", None))
+    if end_d is None:
+        end_d = start_d + timedelta(days=1) if end_t < start_t else start_d
+
+    delta = datetime.combine(end_d, end_t) - datetime.combine(start_d, start_t)
+    seconds = (
+        Decimal(delta.days) * Decimal(86400)
+        + Decimal(delta.seconds)
+        + Decimal(delta.microseconds) / Decimal(1000000)
+    )
+    return seconds / Decimal(3600)
+
+
+def _leg_hours(state: _BuildState, row: Any, tail: str) -> Decimal:
+    """Block duration when both clocks are present; otherwise stored run time.
+
+    A negative block duration counts as 0 hours and is flagged.
+    """
+    block = _block_hours(row)
+    if block is None:
+        return _row_run_time(row)
+    if block < _ZERO:
+        _flag(
+            state,
+            code="negative_block_hours",
+            message=(
+                f"block_hours={block} (on-blocks is before off-blocks) "
+                "— logbook entry error; hours counted as 0"
+            ),
+            row=row,
+            tail=tail,
+        )
+        return _ZERO
+    return block
+
+
 def _row_run_time(row: Any) -> Decimal:
-    """Leg hours for fuel burn.
+    """Fallback leg hours when off-blocks or on-blocks clocks are missing.
 
     Explicit airframe run time wins, including 0. Otherwise the tachometer
     delta, then the stored auto run time, then tachometer total, else 0.
@@ -427,7 +494,7 @@ def process_atl_rows(rows: Sequence[Any]) -> _BuildState:
 
         mk = month_key(origin.year, origin.month)
         tail = _normalize_tail(row.registration)
-        hours = _row_run_time(row)
+        hours = _leg_hours(state, row, tail)
         landings = int(_nz(getattr(row, "number_of_landings", None)))
 
         left_prior = _to_decimal(getattr(row, "fuel_qty_left_prior_departure", None))

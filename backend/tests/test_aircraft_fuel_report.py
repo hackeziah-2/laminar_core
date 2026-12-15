@@ -1,6 +1,6 @@
 """Unit tests for monthly aircraft fuel report formulas and aggregation."""
 
-from datetime import date
+from datetime import date, time
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -565,3 +565,87 @@ def test_negative_oil_counts_zero_and_is_flagged():
     assert state.grand.hours == Decimal("2")
     assert state.grand.oil == Decimal("0")
     assert any(f.code == "negative_oil_consumed" for f in state.flags)
+
+
+def test_block_hours_one_plus_twelve_is_one_point_two():
+    """10:00 to 11:12 is 1+12 = 1.20, even when airframe run time differs."""
+    rows = [
+        _row(
+            airframe_run_time=Decimal("9"),
+            origin_time=time(10, 0),
+            destination_time=time(11, 12),
+        )
+    ]
+    report = build_fuel_report(rows, start_month="2026-01", end_month="2026-01")
+    assert report.summary.total_hours == 1.2
+
+
+def test_block_hours_cross_midnight_is_four_point_zero_eight():
+    """23:08 to 03:13 with no destination date is 4+05 = 4.08. Fuel is unchanged."""
+    rows = [
+        _row(
+            airframe_run_time=Decimal("9"),
+            origin_time=time(23, 8),
+            destination_time=time(3, 13),
+            fuel_qty_left_prior_departure=Decimal("20"),
+            fuel_qty_right_prior_departure=Decimal("20"),
+            fuel_qty_left_after_on_blks=Decimal("13"),
+            fuel_qty_right_after_on_blks=Decimal("12"),
+        )
+    ]
+    report = build_fuel_report(rows, start_month="2026-01", end_month="2026-01")
+    assert report.summary.total_hours == 4.08
+    assert report.summary.total_fuel_gal == 15.0
+
+
+def test_block_hours_sum_carries_minutes():
+    """1+12, 0+48, and 2+05 total 4+05 = 4.08 hours."""
+    rows = [
+        _row(
+            id=1,
+            sequence_no="1",
+            origin_time=time(10, 0),
+            destination_time=time(11, 12),
+        ),
+        _row(
+            id=2,
+            sequence_no="2",
+            origin_time=time(12, 0),
+            destination_time=time(12, 48),
+        ),
+        _row(
+            id=3,
+            sequence_no="3",
+            origin_time=time(13, 0),
+            destination_time=time(15, 5),
+        ),
+    ]
+    report = build_fuel_report(rows, start_month="2026-01", end_month="2026-01")
+    assert report.summary.total_hours == 4.08
+
+
+def test_missing_clock_keeps_airframe_run_time():
+    rows = [
+        _row(
+            airframe_run_time=Decimal("2.5"),
+            origin_time=None,
+            destination_time=time(11, 12),
+        )
+    ]
+    report = build_fuel_report(rows, start_month="2026-01", end_month="2026-01")
+    assert report.summary.total_hours == 2.5
+
+
+def test_negative_block_hours_count_zero_and_are_flagged():
+    rows = [
+        _row(
+            airframe_run_time=Decimal("5"),
+            origin_date=date(2026, 1, 15),
+            origin_time=time(10, 0),
+            destination_date=date(2026, 1, 14),
+            destination_time=time(11, 0),
+        )
+    ]
+    state = process_atl_rows(rows)
+    assert state.grand.hours == Decimal("0")
+    assert any(f.code == "negative_block_hours" for f in state.flags)
